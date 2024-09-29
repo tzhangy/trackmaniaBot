@@ -8,6 +8,9 @@ from extractspeed import SpeedReader
 from TrackAnalyzer import TrackAnalyzer
 import time
 import pyautogui
+import os
+import pickle
+import datetime
 
 class DQN(nn.Module):
     """
@@ -21,9 +24,9 @@ class DQN(nn.Module):
     """
     def __init__(self, input_size, output_size):
         super(DQN, self).__init__()
-        self.fc1 = nn.Linear(input_size, 64)
-        self.fc2 = nn.Linear(64, 64)
-        self.fc3 = nn.Linear(64, output_size)
+        self.fc1 = nn.Linear(input_size, 16)
+        self.fc2 = nn.Linear(16, 16)
+        self.fc3 = nn.Linear(16, output_size)
 
     def forward(self, x):
         """
@@ -66,6 +69,7 @@ class TrackmaniaAI:
 
         self.speed_reader = SpeedReader(63, 95, 200, 162)
         self.track_analyzer = TrackAnalyzer()
+        self.current_action = None  # Track the current action
 
     def get_state(self):
         """
@@ -87,10 +91,10 @@ class TrackmaniaAI:
             state (numpy.ndarray): The current state vector.
 
         Returns:
-            int: The chosen action (0: No action, 1: Left, 2: Right, 3: Accelerate).
+            int: The chosen action (0: No action, 1: Left, 2: Right, 3: Accelerate, 4: Left + Accelerate, 5: Right + Accelerate).
         """
         if random.random() < self.epsilon:
-            return random.randint(0, 3)
+            return random.randint(0, 5)
         with torch.no_grad():
             state_tensor = torch.FloatTensor(state).unsqueeze(0).to(self.device)
             q_values = self.policy_net(state_tensor)
@@ -101,22 +105,48 @@ class TrackmaniaAI:
         Execute the chosen action in the game environment.
 
         Args:
-            action (int): The action to take (0: No action, 1: Left, 2: Right, 3: Accelerate).
+            action (int): The action to take (0: No action, 1: Left, 2: Right, 3: Accelerate, 4: Left + Accelerate, 5: Right + Accelerate).
         """
+        # Release keys if the action changes
+        if self.current_action is not None and self.current_action != action:
+            self.release_keys(self.current_action)
+
+        self.current_action = action
+
         if action == 1:  # Left
             pyautogui.keyDown('left')
-            time.sleep(0.1)
-            pyautogui.keyUp('left')
         elif action == 2:  # Right
             pyautogui.keyDown('right')
-            time.sleep(0.1)
-            pyautogui.keyUp('right')
         elif action == 3:  # Accelerate
             pyautogui.keyDown('up')
-            time.sleep(0.1)
+        elif action == 4:  # Left + Accelerate
+            pyautogui.keyDown('left')
+            pyautogui.keyDown('up')
+        elif action == 5:  # Right + Accelerate
+            pyautogui.keyDown('right')
+            pyautogui.keyDown('up')
+
+    def release_keys(self, action):
+        """
+        Release the keys associated with the given action.
+
+        Args:
+            action (int): The action whose keys should be released.
+        """
+        if action == 1:  # Left
+            pyautogui.keyUp('left')
+        elif action == 2:  # Right
+            pyautogui.keyUp('right')
+        elif action == 3:  # Accelerate
+            pyautogui.keyUp('up')
+        elif action == 4:  # Left + Accelerate
+            pyautogui.keyUp('left')
+            pyautogui.keyUp('up')
+        elif action == 5:  # Right + Accelerate
+            pyautogui.keyUp('right')
             pyautogui.keyUp('up')
 
-    def train(self, num_episodes, save_interval=10, load_file=None):
+    def train(self, num_episodes, save_interval=10, load_file=None, update_progress_callback=None, stop_event=None):
         """
         Train the agent for a specified number of episodes.
 
@@ -124,15 +154,27 @@ class TrackmaniaAI:
             num_episodes (int): The number of episodes to train for.
             save_interval (int): Number of episodes between each save.
             load_file (str, optional): Path to a file to load the state from.
+            update_progress_callback (callable, optional): Callback function to update the GUI.
+            stop_event (threading.Event, optional): Event to signal stopping the training.
         """
         if load_file:
             self.load_state(load_file)
 
         for episode in range(num_episodes):
+            if stop_event and stop_event.is_set():
+                print("Training stopped.")
+                self.release_keys(self.current_action)  # Release keys when stopping
+                break
+
             state = self.get_state()
             total_reward = 0
 
             for _ in range(1000):  # Limit each episode to 1000 steps
+                if stop_event and stop_event.is_set():
+                    print("Training stopped.")
+                    self.release_keys(self.current_action)  # Release keys when stopping
+                    break
+
                 action = self.choose_action(state)
                 self.take_action(action)
 
@@ -143,13 +185,17 @@ class TrackmaniaAI:
                 self.memory.append((state, action, reward, next_state))
                 state = next_state
 
-                self.optimize_model()
-
                 if self.is_episode_finished():
+                    self.release_keys(self.current_action)  # Release keys at the end of an episode
                     break
+
+            self.optimize_model()  # Optimize at the end of the episode
 
             self.epsilon = max(self.epsilon_min, self.epsilon * self.epsilon_decay)
             print(f"Episode {episode + 1}, Total Reward: {total_reward}, Epsilon: {self.epsilon:.2f}")
+
+            if update_progress_callback:
+                update_progress_callback(episode + 1, num_episodes, total_reward, self.epsilon)
 
             if (episode + 1) % save_interval == 0:
                 self.save_state()
@@ -276,7 +322,7 @@ class TrackmaniaAI:
 
 if __name__ == "__main__":
     input_size = 10  # 9 distances + 1 speed
-    output_size = 4  # 0: No action, 1: Left, 2: Right, 3: Accelerate
+    output_size = 6  # 0: No action, 1: Left, 2: Right, 3: Accelerate, 4: Left + Accelerate, 5: Right + Accelerate
     
     ai = TrackmaniaAI(input_size, output_size)
     
